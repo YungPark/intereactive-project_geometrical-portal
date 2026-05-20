@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Geometrical Portal</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { background: #000; overflow: hidden; width: 100vw; height: 100vh; }
+
+    #cam {
+      position: fixed; inset: 0;
+      width: 100%; height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+      z-index: 1;
+    }
+    #overlay {
+      position: fixed; inset: 0;
+      width: 100%; height: 100%;
+      z-index: 2; pointer-events: none;
+    }
+    #portal {
+      position: fixed; inset: 0;
+      width: 100%; height: 100%;
+      z-index: 3; pointer-events: none;
+    }
+
+    #hud {
+      position: fixed; bottom: 24px; left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      font-family: 'Courier New', monospace;
+      display: flex; flex-direction: column; align-items: center; gap: 8px;
+    }
+    #status {
+      display: flex; align-items: center; gap: 9px;
+      background: rgba(0,4,20,.85);
+      border: 1px solid rgba(80,160,255,.3);
+      border-radius: 20px; padding: 8px 20px;
+      color: rgba(100,190,255,.95); font-size: 13px; letter-spacing: .06em;
+      backdrop-filter: blur(10px);
+    }
+    #dot {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: rgba(80,150,255,.6);
+      animation: blink 2s ease-in-out infinite;
+    }
+    #dot.on {
+      background: #0fc; box-shadow: 0 0 8px #0fc, 0 0 16px rgba(0,255,200,.4);
+      animation: ping 1s ease-in-out infinite;
+    }
+    #dbg { color: rgba(255,255,255,.3); font-size: 11px; letter-spacing: .07em; }
+
+    @keyframes blink { 0%,100%{opacity:.4} 50%{opacity:1} }
+    @keyframes ping  { 0%,100%{transform:scale(1)} 50%{transform:scale(1.5)} }
+  </style>
+</head>
+<body>
+  <video id="cam" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <canvas id="portal"></canvas>
+
+  <div id="hud">
+    <div id="status"><div id="dot"></div><span id="msg">Starting…</span></div>
+    <div id="dbg">THUMB + INDEX × BOTH HANDS → OPEN PORTAL</div>
+  </div>
+
+  <!-- MediaPipe Hands (CDN) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+
+  <script>
+  (function () {
+    const MEDIAPIPE_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/';
+
+    /* ── Elements ─────────────────────────────────────────── */
+    const cam     = document.getElementById('cam');
+    const overlay = document.getElementById('overlay');
+    const portal  = document.getElementById('portal');
+    const msg     = document.getElementById('msg');
+    const dot     = document.getElementById('dot');
+    const dbg     = document.getElementById('dbg');
+    const oc      = overlay.getContext('2d');
+
+    /* ── Resize ───────────────────────────────────────────── */
+    function resize() {
+      overlay.width  = portal.width  = window.innerWidth;
+      overlay.height = portal.height = window.innerHeight;
+      if (gl) gl.viewport(0, 0, portal.width, portal.height);
+    }
+    window.addEventListener('resize', resize);
+
+    /* ────────────────────────────────────────────────────────
+       WebGL portal — pure WebGL, no external lib
+    ──────────────────────────────────────────────────────── */
+    const gl = portal.getContext('webgl', { alpha: true, premultipliedAlpha: false });
+    if (!gl) { msg.textContent = '⚠ WebGL not supported'; return; }
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    /* ── Shaders ──────────────────────────────────────────── */
+    const VS = `
+      attribute vec2 a_pos;
+      attribute vec2 a_uv;
+      varying   vec2 v_uv;
+      void main(){
+        v_uv = a_uv;
+        gl_Position = vec4(a_pos, 0.0, 1.0);
+      }`;
+
+    const FS = `
+      precision highp float;
+      uniform sampler2D u_video;
+      uniform vec2      u_res;
+      uniform float     u_opacity;
+      varying vec2      v_uv;
+
+      void main(){
+        /* screen-space UV → video texture UV
+           gl_FragCoord.y=0 is canvas bottom → flip y.
+           video is CSS-mirrored (scaleX(-1))  → flip x. */
+        vec2 screen = gl_FragCoord.xy / u_res;
+        vec2 vUV    = vec2(1.0 - screen.x, 1.0 - screen.y);
+
+        vec3 col = texture2D(u_video, vUV).rgb;
+
+        /* invert all colour channels */
+        col = 1.0 - col;
+
+        /* 3 % edge fade at quad boundary */
+        float eu = min(v_uv.x, 1.0 - v_uv.x);
+        float ev = min(v_uv.y, 1.0 - v_uv.y);
+        float alpha = smoothstep(0.0, 0.03, min(eu, ev)) * u_opacity;
+
+        gl_FragColor = vec4(col, alpha);
+      }`;
+
+    function mkShader(src, type) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+        throw new Error('Shader: ' + gl.getShaderInfoLog(s));
+      return s;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, mkShader(VS, gl.VERTEX_SHADER));
+    gl.attachShader(prog, mkShader(FS, gl.FRAGMENT_SHADER));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
+      throw new Error('Link: ' + gl.getProgramInfoLog(prog));
+
+    const uVideo   = gl.getUniformLocation(prog, 'u_video');
+    const uRes     = gl.getUniformLocation(prog, 'u_res');
+    const uOpacity = gl.getUniformLocation(prog, 'u_opacity');
+    const aPos     = gl.getAttribLocation(prog,  'a_pos');
+    const aUV      = gl.getAttribLocation(prog,  'a_uv');
+
+    /* ── Video texture ────────────────────────────────────── */
+    const videoTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, videoTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    /* ── Quad geometry ────────────────────────────────────── */
+    /* Interleaved VBO: [x,y,u,v] × 4 vertices */
+    const vd  = new Float32Array(16);
+    const vbo = gl.createBuffer();
+    vd[2]=0;vd[3]=0; vd[6]=1;vd[7]=0; vd[10]=1;vd[11]=1; vd[14]=0;vd[15]=1;
+
+    const ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,
+      new Uint16Array([0,1,2, 0,2,3]), gl.STATIC_DRAW);
+
+    function uploadQuad(pts) {
+      for (let i = 0; i < 4; i++) {
+        vd[i*4]   =  pts[i].nx * 2 - 1;
+        vd[i*4+1] = -(pts[i].ny * 2 - 1);
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, vd, gl.DYNAMIC_DRAW);
+    }
+
+    function drawPortal(opacity) {
+      gl.clearColor(0,0,0,0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (opacity < 0.005) return;
+
+      if (cam.readyState >= 2) {
+        gl.bindTexture(gl.TEXTURE_2D, videoTex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, cam);
+      }
+
+      gl.useProgram(prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, videoTex);
+      gl.uniform1i(uVideo,   0);
+      gl.uniform2f(uRes,     portal.width, portal.height);
+      gl.uniform1f(uOpacity, opacity);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER,         vbo);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+      gl.enableVertexAttribArray(aPos);
+      gl.enableVertexAttribArray(aUV);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 16, 0);
+      gl.vertexAttribPointer(aUV,  2, gl.FLOAT, false, 16, 8);
+      gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+    }
+
+    /* ── Overlay ──────────────────────────────────────────── */
+    function drawOverlay(all, quad) {
+      const w = overlay.width, h = overlay.height;
+      oc.clearRect(0, 0, w, h);
+      if (!all.length || quad) return;
+
+      /* waiting state: show fingertip dots */
+      all.forEach(p => {
+        const x = p.nx*w, y = p.ny*h;
+        const g = oc.createRadialGradient(x,y,0, x,y,20);
+        g.addColorStop(0, 'rgba(0,255,200,.5)');
+        g.addColorStop(1, 'rgba(0,200,255,0)');
+        oc.beginPath(); oc.arc(x,y,20,0,Math.PI*2);
+        oc.fillStyle = g; oc.fill();
+        oc.beginPath(); oc.arc(x,y,4,0,Math.PI*2);
+        oc.fillStyle = '#0fe'; oc.fill();
+      });
+    }
+
+    /* ── State ────────────────────────────────────────────── */
+    let quad4      = null;
+    let tgtOpacity = 0;
+    let curOpacity = 0;
+
+    function sortCCW(pts) {
+      const cx = pts.reduce((s,p)=>s+p.nx,0)/pts.length;
+      const cy = pts.reduce((s,p)=>s+p.ny,0)/pts.length;
+      return [...pts].sort((a,b)=>
+        Math.atan2(a.ny-cy,a.nx-cx) - Math.atan2(b.ny-cy,b.nx-cx));
+    }
+
+    /* ── MediaPipe Hands ──────────────────────────────────── */
+    if (typeof Hands === 'undefined') {
+      msg.textContent = '⚠ MediaPipe failed to load';
+      return;
+    }
+
+    const hands = new Hands({ locateFile: f => MEDIAPIPE_CDN + f });
+    hands.setOptions({
+      maxNumHands:            2,
+      modelComplexity:        1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence:  0.5,
+    });
+
+    let frameN = 0;
+    hands.onResults(results => {
+      frameN++;
+      const all = [];
+      const n   = results.multiHandLandmarks?.length ?? 0;
+
+      if (n > 0) {
+        results.multiHandLandmarks.forEach(lm => {
+          [4, 8].forEach(i =>
+            all.push({ nx: 1 - lm[i].x, ny: lm[i].y })
+          );
+        });
+      }
+
+      dbg.textContent = `hands:${n}  pts:${all.length}  frame:${frameN}`;
+
+      if (all.length === 4) {
+        quad4 = sortCCW(all);
+        uploadQuad(quad4);
+        tgtOpacity = 1;
+        dot.className = 'on';
+        msg.textContent = '✦  PORTAL OPEN';
+      } else {
+        quad4 = null;
+        tgtOpacity = 0;
+        dot.className = '';
+        msg.textContent = n > 0 ? `${n}/2 hands detected` : 'Show both hands';
+      }
+
+      drawOverlay(all, quad4);
+    });
+
+    /* ── Camera ───────────────────────────────────────────── */
+    navigator.mediaDevices.getUserMedia({
+      video: { width:{ideal:1280}, height:{ideal:720}, facingMode:'user' },
+      audio: false,
+    }).then(stream => {
+      cam.srcObject = stream;
+      msg.textContent = 'Loading hand model…';
+
+      cam.addEventListener('loadeddata', () => {
+        msg.textContent = 'Show both hands';
+        let sending = false;
+        async function sendLoop() {
+          if (!sending && cam.readyState >= 2) {
+            sending = true;
+            try   { await hands.send({ image: cam }); }
+            catch { /* ignore frame errors */ }
+            finally { sending = false; }
+          }
+          requestAnimationFrame(sendLoop);
+        }
+        sendLoop();
+      });
+    }).catch(err => {
+      msg.textContent = '⚠ Camera: ' + err.message;
+    });
+
+    /* ── Render loop ──────────────────────────────────────── */
+    function render() {
+      curOpacity += (tgtOpacity - curOpacity) * 0.08;
+      drawPortal(curOpacity);
+      requestAnimationFrame(render);
+    }
+    resize();
+    render();
+  })();
+  </script>
+</body>
+</html>
